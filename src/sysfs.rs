@@ -260,412 +260,6 @@ fn find_mount_for_uuid(
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::symlink;
-
-    #[test]
-    fn collects_member_capacity_and_refreshes_cached_usage_on_state_change() {
-        struct Fixture(PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let fixture = Fixture(std::env::temp_dir().join(
-            format!("nasty-top-allocation-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()),
-        ));
-        for dir in [
-            "options",
-            "internal",
-            "dev-31",
-            "backing",
-            "time_stats",
-            "time_stats_json",
-        ] {
-            std::fs::create_dir_all(fixture.0.join(dir)).unwrap();
-        }
-        for (name, value) in [
-            ("options/metadata_target", "ssd.nvme"),
-            ("options/metadata_replicas", "3"),
-            ("options/reconcile_enabled", "0"),
-            ("dev-31/dev", "nvme0n1p3"),
-            ("dev-31/uuid", "test-member-uuid"),
-            ("dev-31/io_errors", include_str!("fixtures/io-errors.txt")),
-            ("dev-31/label", "ssd.nvme.31"),
-            ("dev-31/state", "[rw] ro failed spare"),
-            ("dev-31/durability", "1"),
-            ("dev-31/data_allowed", "journal,btree,user"),
-            ("dev-31/bucket_size", "1.00M"),
-            ("dev-31/nbuckets", "1000"),
-            ("backing/size", "99999999999"),
-            (
-                "time_stats/journal_flush_write",
-                "count: 4\nduration of events\n  mean: 2 s 100 ms\ntime between events\n  mean: 2 s 5 s\n",
-            ),
-            (
-                "time_stats_json/journal_flush_seq",
-                "{\"count\":0,\"duration_ewma_ns\":{\"mean\":0}}",
-            ),
-            (
-                "dev-31/alloc_debug",
-                include_str!("fixtures/member-alloc-debug.txt"),
-            ),
-            (
-                "internal/alloc_debug",
-                include_str!("fixtures/fs-alloc-debug.txt"),
-            ),
-        ] {
-            std::fs::write(fixture.0.join(name), value).unwrap();
-        }
-        symlink("../backing", fixture.0.join("dev-31/block")).unwrap();
-        let fs = BcachefsFs {
-            uuid: "fixture".into(),
-            mount_point: "/".into(),
-            fs_name: "fixture".into(),
-            sysfs: fixture.0.clone(),
-        };
-        let first = snapshot(&fs);
-        assert_eq!(first.devices[0].identity(), "test-member-uuid");
-        assert_eq!(first.devices[0].io_errors, 115); // lifetime, not lifetime + since-reset
-        let flush = first
-            .all_time_stats
-            .iter()
-            .find(|s| s.name == "journal_flush_write")
-            .unwrap();
-        assert_eq!(flush.dur_recent_ns, 100_000_000);
-        assert!(flush.recent_valid);
-        assert!(
-            first
-                .all_time_stats
-                .iter()
-                .any(|s| s.name == "journal_flush_seq" && s.count == 0)
-        );
-        assert_eq!(first.devices[0].allocation.state.as_deref(), Some("rw"));
-        assert_eq!(first.devices[0].allocation.online, Some(true));
-        assert_eq!(first.devices[0].allocation.capacity_bytes, Some(1000 << 20)); // member, not entire backing disk
-        assert_eq!(first.devices[0].allocation.free_bytes, Some(100 << 20));
-        assert_eq!(first.btree_disk_bytes, Some(7_821_903_360 * 512));
-        std::fs::write(fixture.0.join("dev-31/nbuckets"), "2000").unwrap();
-        std::fs::write(fixture.0.join("internal/alloc_debug"), "btree 1\n").unwrap();
-        let cached = snapshot_after(&fs, Some(&first));
-        assert_eq!(
-            cached.devices[0].allocation.capacity_bytes,
-            Some(1000 << 20)
-        );
-        assert_eq!(cached.btree_disk_bytes, first.btree_disk_bytes);
-        std::fs::write(fixture.0.join("dev-31/state"), "rw [ro] failed spare").unwrap();
-        let fresh = snapshot_after(&fs, Some(&cached));
-        assert_eq!(fresh.devices[0].allocation.state.as_deref(), Some("ro"));
-        assert_eq!(fresh.devices[0].allocation.capacity_bytes, Some(2000 << 20));
-        assert_eq!(fresh.btree_disk_bytes, Some(512));
-        std::fs::remove_file(fixture.0.join("dev-31/alloc_debug")).unwrap();
-        let mut expired = fresh;
-        expired.allocation_sampled_at =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(11));
-        let missing = snapshot_after(&fs, Some(&expired));
-        assert_eq!(missing.devices[0].allocation.free_bytes, None); // never reuse stale success after a failed refresh
-        // dm members use the same io_done and diskstats paths as sdX/NVMe.
-        std::fs::write(fixture.0.join("dev-31/dev"), "dm-15").unwrap();
-        std::fs::write(
-            fixture.0.join("dev-31/io_done"),
-            r#"{"read":{"user":8192},"write":{"journal":4096}}"#,
-        )
-        .unwrap();
-        let mapped = read_devices(
-            &fixture.0,
-            "253 15 dm-15 10 0 20 30 40 0 80 90 0 10 20 0 0 0 0 5 10",
-        )
-        .remove(0);
-        assert_eq!(mapped.name, "dm-15");
-        assert_eq!(mapped.io_done_read, 8192);
-        assert_eq!(mapped.io_done_write, 4096);
-        assert_eq!(mapped.diskstats_reads, 10);
-        assert_eq!(mapped.diskstats_writes, 40);
-    }
-
-    #[test]
-    fn reconcile_keeps_metadata_backlog_and_does_not_treat_parent_wait_as_idle() {
-        let status = parse_reconcile_status(include_str!("fixtures/reconcile-status.txt"));
-        assert_eq!(status.state.as_deref(), Some("working"));
-        assert_eq!(
-            status.metadata_pending("target"),
-            parse_human_bytes("1.16T")
-        );
-        assert_eq!(status.metadata_pending("replicas"), Some(0));
-        assert!(
-            status
-                .summary()
-                .contains("target:data=124.00 GiB meta=1.16 TiB")
-        );
-        assert_eq!(status.scan_pending, Some(0));
-    }
-
-    #[test]
-    fn reconcile_handles_metadata_only_reordered_and_partial_columns() {
-        let status = parse_reconcile_status(
-            "Scan pending: 2\nmetadata data\ntarget: 1.16T 0\nprocessing 12.5%\n",
-        );
-        assert_eq!(
-            status.metadata_pending("target"),
-            parse_human_bytes("1.16T")
-        );
-        assert!(status.summary().contains("working 12.5%"));
-        assert!(status.summary().contains("scans:2"));
-        assert!(status.summary().contains("target:data=0 B meta=1.16 TiB"));
-        let partial = parse_reconcile_status("data metadata\ntarget: 124G\n");
-        assert_eq!(partial.metadata_pending("target"), None);
-        assert!(partial.summary().contains("meta=?"));
-        for content in [
-            "",
-            "permission denied",
-            "WARNING: no kernel support\nplease alert upstream",
-        ] {
-            assert_eq!(parse_reconcile_status(content).summary(), "n/a");
-        }
-    }
-
-    #[test]
-    fn gc_pressure_uses_only_signed_device_waits_not_global_wait() {
-        let status = parse_copygc_status(include_str!("fixtures/copy-gc-wait.txt"));
-        assert_eq!(status.running, Some(true));
-        assert_eq!(status.needs_gc.get("nvme1n1p3"), Some(&true));
-        assert_eq!(
-            status.calculated_wait.get("nvme1n1p3").map(String::as_str),
-            Some("-292M")
-        );
-        assert_eq!(status.needs_gc.get("nvme2n1"), Some(&false));
-        assert!(!status.needs_gc.contains_key("Currently waiting for"));
-        assert!(!status.needs_gc.contains_key("unreported"));
-        let truncated = parse_copygc_status(
-            "running: invalid\nCurrently calculated wait:\n dev-2: 0\n dev-3: -\n",
-        );
-        assert_eq!(truncated.running, None);
-        assert_eq!(truncated.needs_gc.get("dev-2"), Some(&true));
-        assert!(!truncated.needs_gc.contains_key("dev-3"));
-    }
-
-    #[test]
-    fn allocator_units_distinguish_free_buckets_live_sectors_and_replica_footprint() {
-        assert_eq!(
-            parse_btree_disk_bytes(include_str!("fixtures/fs-alloc-debug.txt")),
-            Some(7_821_903_360 * 512)
-        );
-        assert_eq!(parse_btree_disk_bytes("btree invalid\n"), None);
-        assert_eq!(parse_btree_disk_bytes("btree 18446744073709551615\n"), None);
-        let mut allocation = MemberAllocation::default();
-        parse_member_usage(
-            include_str!("fixtures/member-alloc-debug.txt"),
-            Some(1 << 20),
-            &mut allocation,
-        );
-        assert_eq!(allocation.free_bytes, Some(100 << 20));
-        assert_eq!(allocation.btree_bytes, Some(900_000 * 512));
-        assert_eq!(
-            allocation.fragmented_bytes,
-            Some((124_000 + 109_600 + 12_400) * 512)
-        );
-        let mut unknown = MemberAllocation::default();
-        parse_member_usage(
-            "buckets sectors fragmented\nfree 100 0 0\nbtree 500 900000 124000\n",
-            None,
-            &mut unknown,
-        );
-        assert_eq!(unknown.free_bytes, None);
-        assert_eq!(unknown.btree_bytes, Some(900_000 * 512));
-        assert_eq!(unknown.fragmented_bytes, None); // table did not finish
-    }
-
-    #[test]
-    fn finds_by_uuid_mount_without_member_device_matching() {
-        let mounts = bcachefs_mounts(
-            "/dev/disk/by-uuid/6ecff1be-9388-482d-a9fd-f1ff6e29a823 /fs/first bcachefs rw 0 0\n",
-        );
-
-        assert_eq!(
-            find_mount_for_uuid(
-                "6ecff1be-9388-482d-a9fd-f1ff6e29a823",
-                Path::new("/nonexistent"),
-                &mounts,
-            ),
-            Some("/fs/first".to_string())
-        );
-    }
-
-    #[test]
-    fn registers_each_legacy_multi_device_source() {
-        let mounts = bcachefs_mounts("/dev/sda:/dev/sdb /fs/pool bcachefs rw 0 0\n");
-
-        assert_eq!(mounts.get("/dev/sda").map(String::as_str), Some("/fs/pool"));
-        assert_eq!(mounts.get("/dev/sdb").map(String::as_str), Some("/fs/pool"));
-    }
-
-    #[test]
-    fn falls_back_to_sparse_member_device_entries() {
-        let root = std::env::temp_dir().join(format!(
-            "nasty-top-sysfs-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let dev_dir = root.join("dev-7");
-        std::fs::create_dir_all(&dev_dir).unwrap();
-        symlink("../../devices/virtual/block/sdb", dev_dir.join("block")).unwrap();
-
-        let mounts = bcachefs_mounts("/dev/sda:/dev/sdb /fs/pool bcachefs rw 0 0\n");
-        assert_eq!(
-            find_mount_for_uuid("example", &root, &mounts),
-            Some("/fs/pool".to_string())
-        );
-
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn keeps_first_mount_for_duplicate_sources() {
-        let mounts = bcachefs_mounts(
-            "/dev/disk/by-uuid/example /fs/original bcachefs rw 0 0\n\
-             /dev/disk/by-uuid/example /fs/bind bcachefs rw 0 0\n",
-        );
-
-        assert_eq!(
-            mounts.get("/dev/disk/by-uuid/example").map(String::as_str),
-            Some("/fs/original")
-        );
-    }
-
-    #[test]
-    fn parses_btree_cache_human_bytes() {
-        assert_eq!(parse_human_bytes("4096"), Some(4096));
-        assert_eq!(parse_human_bytes("256k"), Some(256 * 1024));
-        assert_eq!(parse_human_bytes("1.5M"), Some(1_572_864));
-        assert_eq!(parse_human_bytes("unknown"), None);
-    }
-
-    #[test]
-    fn error_parser_handles_compact_colons_from_argon() {
-        let counts = parse_io_errors(include_str!("fixtures/io-errors-compact.txt")).unwrap();
-        assert_eq!(counts["read"], 0);
-        assert_eq!(counts["write"], 0);
-        assert_eq!(counts["checksum"], 2);
-        assert_eq!(counts["flush"], 0);
-        assert_eq!(counts.values().sum::<u64>(), 2); // do not double-count the since-reset section
-        let counts = parse_io_errors(
-            "read:0\nwrite:\t0\ncsum:2\nFlush errors (device not honoring FUA/flush):3\n",
-        )
-        .unwrap();
-        assert_eq!(counts["checksum"], 2);
-        assert_eq!(counts["flush"], 3);
-        for invalid in ["checksum:", "checksum:bad", "checksum:-2", ":2"] {
-            assert!(parse_io_errors(invalid).is_none(), "accepted {invalid}");
-        }
-    }
-
-    #[test]
-    fn error_parser_preserves_categories_without_double_counting_reset_section() {
-        let counts = parse_io_errors(include_str!("fixtures/io-errors.txt")).unwrap();
-        assert_eq!(counts["read"], 100);
-        assert_eq!(counts["write"], 12);
-        assert_eq!(counts["checksum"], 1);
-        assert_eq!(counts["flush"], 2);
-        assert_eq!(counts.len(), 4);
-        let legacy = parse_io_errors("read 5\nwrite 2\ncsum 1\n").unwrap();
-        assert_eq!(legacy["checksum"], 1);
-        assert!(!legacy.contains_key("flush"));
-        for invalid in [
-            "",
-            "IO errors since filesystem creation\n",
-            "read: bad\n",
-            "read: 3\nwrite: bad\n",
-        ] {
-            assert!(parse_io_errors(invalid).is_none(), "accepted {invalid}");
-        }
-    }
-
-    #[test]
-    fn journal_and_time_stats_keep_unknown_distinct_from_zero() {
-        let (journal, watermark) = parse_journal_state(
-            "dirty journal entries: 0/100\nseq: 19\nseq_ondisk: 18\nwatermark: stripe\n",
-        );
-        assert_eq!(journal.entries, Some((0, 100)));
-        assert_eq!(journal.seq, Some(19));
-        assert_eq!(journal.seq_ondisk, Some(18));
-        assert_eq!(watermark, "stripe");
-        for invalid in [
-            "",
-            "dirty journal entries: ?/100\n",
-            "dirty journal entries: 1/0\n",
-            "dirty journal entries: 101/100\n",
-        ] {
-            assert_eq!(parse_journal_state(invalid).0.entries, None);
-        }
-        assert!(parse_time_stat_text("test", "count: ?\n").is_none());
-        let count_only = parse_time_stat_text("test", "count: 0\n").unwrap();
-        assert_eq!(count_only.count, 0);
-        assert!(!count_only.recent_valid);
-        for mean in ["NaN ms", "-2 ms", "12 unexpected"] {
-            let stat = parse_time_stat_text(
-                "test",
-                &format!("count: 1\nduration of events\nmean: 4 ms {mean}\n"),
-            )
-            .unwrap();
-            assert!(!stat.recent_valid);
-        }
-    }
-
-    #[test]
-    fn parses_host_memory_values_as_bytes() {
-        let meminfo =
-            "MemTotal:       32768 kB\nMemAvailable:   12288 kB\nKReclaimable:    2048 kB\n";
-        assert_eq!(
-            parse_memory_info(meminfo),
-            (32 * 1024 * 1024, 12 * 1024 * 1024, 2 * 1024 * 1024)
-        );
-    }
-
-    #[test]
-    fn parses_diskstats_request_and_queue_fields() {
-        let diskstats = "   8       0 sda 100 5 2000 400 50 2 1000 600 3 700 900 0 0 0 0\n";
-        assert_eq!(
-            parse_diskstats_for(diskstats, "sda"),
-            DiskStats {
-                reads: 100,
-                writes: 50,
-                read_ms: 400,
-                write_ms: 600,
-                in_flight: 3,
-                io_ms: 700,
-                weighted_io_ms: 900,
-                valid: true,
-                discards: Some(0),
-                flushes: None,
-            }
-        );
-        assert_eq!(parse_diskstats_for(diskstats, "sdb"), DiskStats::default());
-        let extended = parse_diskstats_for(
-            "8 0 sda 100 0 0 400 50 0 0 600 3 700 900 7 0 0 1 8 2",
-            "sda",
-        );
-        assert_eq!(extended.discards, Some(7));
-        assert_eq!(extended.flushes, Some(8));
-        let old = parse_diskstats_for("8 0 sda 100 0 0 400 50 0 0 600 3 700 900", "sda");
-        assert!(old.valid);
-        assert_eq!(old.discards, None);
-        assert_eq!(old.flushes, None);
-        assert_eq!(
-            parse_diskstats_for(
-                "8 0 sda invalid 5 2000 400 50 2 1000 600 3 700 900\n",
-                "sda"
-            ),
-            DiskStats::default()
-        );
-    }
-}
-
 /// Read the block device name (e.g. "nvme0n1p1") from a bcachefs sysfs dev-N directory.
 fn read_dev_name(dev_dir: &Path) -> Option<String> {
     // The "block" symlink points to the block device in sysfs
@@ -1824,4 +1418,410 @@ pub fn read_all_process_io() -> Vec<ProcessIo> {
 pub fn write_option(fs: &BcachefsFs, option: &str, value: &str) -> Result<(), String> {
     let path = fs.sysfs.join("options").join(option);
     std::fs::write(&path, value).map_err(|e| format!("Failed to write {option}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn collects_member_capacity_and_refreshes_cached_usage_on_state_change() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(std::env::temp_dir().join(
+            format!("nasty-top-allocation-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()),
+        ));
+        for dir in [
+            "options",
+            "internal",
+            "dev-31",
+            "backing",
+            "time_stats",
+            "time_stats_json",
+        ] {
+            std::fs::create_dir_all(fixture.0.join(dir)).unwrap();
+        }
+        for (name, value) in [
+            ("options/metadata_target", "ssd.nvme"),
+            ("options/metadata_replicas", "3"),
+            ("options/reconcile_enabled", "0"),
+            ("dev-31/dev", "nvme0n1p3"),
+            ("dev-31/uuid", "test-member-uuid"),
+            ("dev-31/io_errors", include_str!("fixtures/io-errors.txt")),
+            ("dev-31/label", "ssd.nvme.31"),
+            ("dev-31/state", "[rw] ro failed spare"),
+            ("dev-31/durability", "1"),
+            ("dev-31/data_allowed", "journal,btree,user"),
+            ("dev-31/bucket_size", "1.00M"),
+            ("dev-31/nbuckets", "1000"),
+            ("backing/size", "99999999999"),
+            (
+                "time_stats/journal_flush_write",
+                "count: 4\nduration of events\n  mean: 2 s 100 ms\ntime between events\n  mean: 2 s 5 s\n",
+            ),
+            (
+                "time_stats_json/journal_flush_seq",
+                "{\"count\":0,\"duration_ewma_ns\":{\"mean\":0}}",
+            ),
+            (
+                "dev-31/alloc_debug",
+                include_str!("fixtures/member-alloc-debug.txt"),
+            ),
+            (
+                "internal/alloc_debug",
+                include_str!("fixtures/fs-alloc-debug.txt"),
+            ),
+        ] {
+            std::fs::write(fixture.0.join(name), value).unwrap();
+        }
+        symlink("../backing", fixture.0.join("dev-31/block")).unwrap();
+        let fs = BcachefsFs {
+            uuid: "fixture".into(),
+            mount_point: "/".into(),
+            fs_name: "fixture".into(),
+            sysfs: fixture.0.clone(),
+        };
+        let first = snapshot(&fs);
+        assert_eq!(first.devices[0].identity(), "test-member-uuid");
+        assert_eq!(first.devices[0].io_errors, 115); // lifetime, not lifetime + since-reset
+        let flush = first
+            .all_time_stats
+            .iter()
+            .find(|s| s.name == "journal_flush_write")
+            .unwrap();
+        assert_eq!(flush.dur_recent_ns, 100_000_000);
+        assert!(flush.recent_valid);
+        assert!(
+            first
+                .all_time_stats
+                .iter()
+                .any(|s| s.name == "journal_flush_seq" && s.count == 0)
+        );
+        assert_eq!(first.devices[0].allocation.state.as_deref(), Some("rw"));
+        assert_eq!(first.devices[0].allocation.online, Some(true));
+        assert_eq!(first.devices[0].allocation.capacity_bytes, Some(1000 << 20)); // member, not entire backing disk
+        assert_eq!(first.devices[0].allocation.free_bytes, Some(100 << 20));
+        assert_eq!(first.btree_disk_bytes, Some(7_821_903_360 * 512));
+        std::fs::write(fixture.0.join("dev-31/nbuckets"), "2000").unwrap();
+        std::fs::write(fixture.0.join("internal/alloc_debug"), "btree 1\n").unwrap();
+        let cached = snapshot_after(&fs, Some(&first));
+        assert_eq!(
+            cached.devices[0].allocation.capacity_bytes,
+            Some(1000 << 20)
+        );
+        assert_eq!(cached.btree_disk_bytes, first.btree_disk_bytes);
+        std::fs::write(fixture.0.join("dev-31/state"), "rw [ro] failed spare").unwrap();
+        let fresh = snapshot_after(&fs, Some(&cached));
+        assert_eq!(fresh.devices[0].allocation.state.as_deref(), Some("ro"));
+        assert_eq!(fresh.devices[0].allocation.capacity_bytes, Some(2000 << 20));
+        assert_eq!(fresh.btree_disk_bytes, Some(512));
+        std::fs::remove_file(fixture.0.join("dev-31/alloc_debug")).unwrap();
+        let mut expired = fresh;
+        expired.allocation_sampled_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(11));
+        let missing = snapshot_after(&fs, Some(&expired));
+        assert_eq!(missing.devices[0].allocation.free_bytes, None); // never reuse stale success after a failed refresh
+        // dm members use the same io_done and diskstats paths as sdX/NVMe.
+        std::fs::write(fixture.0.join("dev-31/dev"), "dm-15").unwrap();
+        std::fs::write(
+            fixture.0.join("dev-31/io_done"),
+            r#"{"read":{"user":8192},"write":{"journal":4096}}"#,
+        )
+        .unwrap();
+        let mapped = read_devices(
+            &fixture.0,
+            "253 15 dm-15 10 0 20 30 40 0 80 90 0 10 20 0 0 0 0 5 10",
+        )
+        .remove(0);
+        assert_eq!(mapped.name, "dm-15");
+        assert_eq!(mapped.io_done_read, 8192);
+        assert_eq!(mapped.io_done_write, 4096);
+        assert_eq!(mapped.diskstats_reads, 10);
+        assert_eq!(mapped.diskstats_writes, 40);
+    }
+
+    #[test]
+    fn reconcile_keeps_metadata_backlog_and_does_not_treat_parent_wait_as_idle() {
+        let status = parse_reconcile_status(include_str!("fixtures/reconcile-status.txt"));
+        assert_eq!(status.state.as_deref(), Some("working"));
+        assert_eq!(
+            status.metadata_pending("target"),
+            parse_human_bytes("1.16T")
+        );
+        assert_eq!(status.metadata_pending("replicas"), Some(0));
+        assert!(
+            status
+                .summary()
+                .contains("target:data=124.00 GiB meta=1.16 TiB")
+        );
+        assert_eq!(status.scan_pending, Some(0));
+    }
+
+    #[test]
+    fn reconcile_handles_metadata_only_reordered_and_partial_columns() {
+        let status = parse_reconcile_status(
+            "Scan pending: 2\nmetadata data\ntarget: 1.16T 0\nprocessing 12.5%\n",
+        );
+        assert_eq!(
+            status.metadata_pending("target"),
+            parse_human_bytes("1.16T")
+        );
+        assert!(status.summary().contains("working 12.5%"));
+        assert!(status.summary().contains("scans:2"));
+        assert!(status.summary().contains("target:data=0 B meta=1.16 TiB"));
+        let partial = parse_reconcile_status("data metadata\ntarget: 124G\n");
+        assert_eq!(partial.metadata_pending("target"), None);
+        assert!(partial.summary().contains("meta=?"));
+        for content in [
+            "",
+            "permission denied",
+            "WARNING: no kernel support\nplease alert upstream",
+        ] {
+            assert_eq!(parse_reconcile_status(content).summary(), "n/a");
+        }
+    }
+
+    #[test]
+    fn gc_pressure_uses_only_signed_device_waits_not_global_wait() {
+        let status = parse_copygc_status(include_str!("fixtures/copy-gc-wait.txt"));
+        assert_eq!(status.running, Some(true));
+        assert_eq!(status.needs_gc.get("nvme1n1p3"), Some(&true));
+        assert_eq!(
+            status.calculated_wait.get("nvme1n1p3").map(String::as_str),
+            Some("-292M")
+        );
+        assert_eq!(status.needs_gc.get("nvme2n1"), Some(&false));
+        assert!(!status.needs_gc.contains_key("Currently waiting for"));
+        assert!(!status.needs_gc.contains_key("unreported"));
+        let truncated = parse_copygc_status(
+            "running: invalid\nCurrently calculated wait:\n dev-2: 0\n dev-3: -\n",
+        );
+        assert_eq!(truncated.running, None);
+        assert_eq!(truncated.needs_gc.get("dev-2"), Some(&true));
+        assert!(!truncated.needs_gc.contains_key("dev-3"));
+    }
+
+    #[test]
+    fn allocator_units_distinguish_free_buckets_live_sectors_and_replica_footprint() {
+        assert_eq!(
+            parse_btree_disk_bytes(include_str!("fixtures/fs-alloc-debug.txt")),
+            Some(7_821_903_360 * 512)
+        );
+        assert_eq!(parse_btree_disk_bytes("btree invalid\n"), None);
+        assert_eq!(parse_btree_disk_bytes("btree 18446744073709551615\n"), None);
+        let mut allocation = MemberAllocation::default();
+        parse_member_usage(
+            include_str!("fixtures/member-alloc-debug.txt"),
+            Some(1 << 20),
+            &mut allocation,
+        );
+        assert_eq!(allocation.free_bytes, Some(100 << 20));
+        assert_eq!(allocation.btree_bytes, Some(900_000 * 512));
+        assert_eq!(
+            allocation.fragmented_bytes,
+            Some((124_000 + 109_600 + 12_400) * 512)
+        );
+        let mut unknown = MemberAllocation::default();
+        parse_member_usage(
+            "buckets sectors fragmented\nfree 100 0 0\nbtree 500 900000 124000\n",
+            None,
+            &mut unknown,
+        );
+        assert_eq!(unknown.free_bytes, None);
+        assert_eq!(unknown.btree_bytes, Some(900_000 * 512));
+        assert_eq!(unknown.fragmented_bytes, None); // table did not finish
+    }
+
+    #[test]
+    fn finds_by_uuid_mount_without_member_device_matching() {
+        let mounts = bcachefs_mounts(
+            "/dev/disk/by-uuid/6ecff1be-9388-482d-a9fd-f1ff6e29a823 /fs/first bcachefs rw 0 0\n",
+        );
+
+        assert_eq!(
+            find_mount_for_uuid(
+                "6ecff1be-9388-482d-a9fd-f1ff6e29a823",
+                Path::new("/nonexistent"),
+                &mounts,
+            ),
+            Some("/fs/first".to_string())
+        );
+    }
+
+    #[test]
+    fn registers_each_legacy_multi_device_source() {
+        let mounts = bcachefs_mounts("/dev/sda:/dev/sdb /fs/pool bcachefs rw 0 0\n");
+
+        assert_eq!(mounts.get("/dev/sda").map(String::as_str), Some("/fs/pool"));
+        assert_eq!(mounts.get("/dev/sdb").map(String::as_str), Some("/fs/pool"));
+    }
+
+    #[test]
+    fn falls_back_to_sparse_member_device_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "nasty-top-sysfs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dev_dir = root.join("dev-7");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        symlink("../../devices/virtual/block/sdb", dev_dir.join("block")).unwrap();
+
+        let mounts = bcachefs_mounts("/dev/sda:/dev/sdb /fs/pool bcachefs rw 0 0\n");
+        assert_eq!(
+            find_mount_for_uuid("example", &root, &mounts),
+            Some("/fs/pool".to_string())
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn keeps_first_mount_for_duplicate_sources() {
+        let mounts = bcachefs_mounts(
+            "/dev/disk/by-uuid/example /fs/original bcachefs rw 0 0\n\
+             /dev/disk/by-uuid/example /fs/bind bcachefs rw 0 0\n",
+        );
+
+        assert_eq!(
+            mounts.get("/dev/disk/by-uuid/example").map(String::as_str),
+            Some("/fs/original")
+        );
+    }
+
+    #[test]
+    fn parses_btree_cache_human_bytes() {
+        assert_eq!(parse_human_bytes("4096"), Some(4096));
+        assert_eq!(parse_human_bytes("256k"), Some(256 * 1024));
+        assert_eq!(parse_human_bytes("1.5M"), Some(1_572_864));
+        assert_eq!(parse_human_bytes("unknown"), None);
+    }
+
+    #[test]
+    fn error_parser_handles_compact_colons_from_argon() {
+        let counts = parse_io_errors(include_str!("fixtures/io-errors-compact.txt")).unwrap();
+        assert_eq!(counts["read"], 0);
+        assert_eq!(counts["write"], 0);
+        assert_eq!(counts["checksum"], 2);
+        assert_eq!(counts["flush"], 0);
+        assert_eq!(counts.values().sum::<u64>(), 2); // do not double-count the since-reset section
+        let counts = parse_io_errors(
+            "read:0\nwrite:\t0\ncsum:2\nFlush errors (device not honoring FUA/flush):3\n",
+        )
+        .unwrap();
+        assert_eq!(counts["checksum"], 2);
+        assert_eq!(counts["flush"], 3);
+        for invalid in ["checksum:", "checksum:bad", "checksum:-2", ":2"] {
+            assert!(parse_io_errors(invalid).is_none(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn error_parser_preserves_categories_without_double_counting_reset_section() {
+        let counts = parse_io_errors(include_str!("fixtures/io-errors.txt")).unwrap();
+        assert_eq!(counts["read"], 100);
+        assert_eq!(counts["write"], 12);
+        assert_eq!(counts["checksum"], 1);
+        assert_eq!(counts["flush"], 2);
+        assert_eq!(counts.len(), 4);
+        let legacy = parse_io_errors("read 5\nwrite 2\ncsum 1\n").unwrap();
+        assert_eq!(legacy["checksum"], 1);
+        assert!(!legacy.contains_key("flush"));
+        for invalid in [
+            "",
+            "IO errors since filesystem creation\n",
+            "read: bad\n",
+            "read: 3\nwrite: bad\n",
+        ] {
+            assert!(parse_io_errors(invalid).is_none(), "accepted {invalid}");
+        }
+    }
+
+    #[test]
+    fn journal_and_time_stats_keep_unknown_distinct_from_zero() {
+        let (journal, watermark) = parse_journal_state(
+            "dirty journal entries: 0/100\nseq: 19\nseq_ondisk: 18\nwatermark: stripe\n",
+        );
+        assert_eq!(journal.entries, Some((0, 100)));
+        assert_eq!(journal.seq, Some(19));
+        assert_eq!(journal.seq_ondisk, Some(18));
+        assert_eq!(watermark, "stripe");
+        for invalid in [
+            "",
+            "dirty journal entries: ?/100\n",
+            "dirty journal entries: 1/0\n",
+            "dirty journal entries: 101/100\n",
+        ] {
+            assert_eq!(parse_journal_state(invalid).0.entries, None);
+        }
+        assert!(parse_time_stat_text("test", "count: ?\n").is_none());
+        let count_only = parse_time_stat_text("test", "count: 0\n").unwrap();
+        assert_eq!(count_only.count, 0);
+        assert!(!count_only.recent_valid);
+        for mean in ["NaN ms", "-2 ms", "12 unexpected"] {
+            let stat = parse_time_stat_text(
+                "test",
+                &format!("count: 1\nduration of events\nmean: 4 ms {mean}\n"),
+            )
+            .unwrap();
+            assert!(!stat.recent_valid);
+        }
+    }
+
+    #[test]
+    fn parses_host_memory_values_as_bytes() {
+        let meminfo =
+            "MemTotal:       32768 kB\nMemAvailable:   12288 kB\nKReclaimable:    2048 kB\n";
+        assert_eq!(
+            parse_memory_info(meminfo),
+            (32 * 1024 * 1024, 12 * 1024 * 1024, 2 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn parses_diskstats_request_and_queue_fields() {
+        let diskstats = "   8       0 sda 100 5 2000 400 50 2 1000 600 3 700 900 0 0 0 0\n";
+        assert_eq!(
+            parse_diskstats_for(diskstats, "sda"),
+            DiskStats {
+                reads: 100,
+                writes: 50,
+                read_ms: 400,
+                write_ms: 600,
+                in_flight: 3,
+                io_ms: 700,
+                weighted_io_ms: 900,
+                valid: true,
+                discards: Some(0),
+                flushes: None,
+            }
+        );
+        assert_eq!(parse_diskstats_for(diskstats, "sdb"), DiskStats::default());
+        let extended = parse_diskstats_for(
+            "8 0 sda 100 0 0 400 50 0 0 600 3 700 900 7 0 0 1 8 2",
+            "sda",
+        );
+        assert_eq!(extended.discards, Some(7));
+        assert_eq!(extended.flushes, Some(8));
+        let old = parse_diskstats_for("8 0 sda 100 0 0 400 50 0 0 600 3 700 900", "sda");
+        assert!(old.valid);
+        assert_eq!(old.discards, None);
+        assert_eq!(old.flushes, None);
+        assert_eq!(
+            parse_diskstats_for(
+                "8 0 sda invalid 5 2000 400 50 2 1000 600 3 700 900\n",
+                "sda"
+            ),
+            DiskStats::default()
+        );
+    }
 }
