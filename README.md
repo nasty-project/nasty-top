@@ -53,7 +53,7 @@ cargo install nasty-top --locked
 This builds the binary from source and installs it into Cargo's binary directory, normally `~/.cargo/bin`. Ensure that directory is on `PATH`. To install this specific release:
 
 ```bash
-cargo install nasty-top --version 0.0.11 --locked
+cargo install nasty-top --version 0.0.12 --locked
 ```
 
 ### Other installation methods
